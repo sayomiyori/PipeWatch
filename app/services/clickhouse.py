@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 import clickhouse_connect
 
@@ -53,12 +54,15 @@ CREATE TABLE IF NOT EXISTS {settings.CLICKHOUSE_DATABASE}.logs (
     span_id String DEFAULT '',
     metadata String DEFAULT '{{}}',
     host String DEFAULT '',
+    tenant_id String DEFAULT '',
+    log_id String DEFAULT '',
+    content_hash String DEFAULT '',
     INDEX idx_service service TYPE set(100) GRANULARITY 1,
     INDEX idx_level level TYPE set(10) GRANULARITY 1,
     INDEX idx_trace trace_id TYPE bloom_filter(0.01) GRANULARITY 1
-) ENGINE = MergeTree()
+) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (service, level, timestamp)
+ORDER BY (tenant_id, log_id)
 TTL toDateTime(timestamp) + INTERVAL 30 DAY
 """
         return ClickHouseQueries(
@@ -71,14 +75,60 @@ TTL toDateTime(timestamp) + INTERVAL 30 DAY
         # Additive adoption keeps historical standalone rows in the empty scope.
         self._client.command(f"ALTER TABLE {settings.CLICKHOUSE_DATABASE}.logs ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT ''")
         self._client.command(f"ALTER TABLE {settings.CLICKHOUSE_DATABASE}.logs ADD COLUMN IF NOT EXISTS log_id String DEFAULT ''")
+        self._client.command(f"ALTER TABLE {settings.CLICKHOUSE_DATABASE}.logs ADD COLUMN IF NOT EXISTS content_hash String DEFAULT ''")
+        self._migrate_to_replacing_merge_tree()
+
+    def _migrate_to_replacing_merge_tree(self) -> None:
+        """Rebuild a legacy MergeTree table: the engine and sort key cannot be altered in place."""
+        db = settings.CLICKHOUSE_DATABASE
+        rows = self._client.query(
+            f"SELECT engine, sorting_key FROM system.tables WHERE database='{db}' AND name='logs'"
+        ).result_rows or []
+        if not rows:
+            return
+        engine, sorting_key = rows[0][0], rows[0][1]
+        if engine == "ReplacingMergeTree" and sorting_key == "tenant_id, log_id":
+            return
+        columns = ("timestamp, service, level, message, trace_id, span_id, metadata, host, "
+                   "tenant_id, log_id, content_hash")
+        self._client.command(self._queries.create_logs_table.replace(".logs (", ".logs_v2 ("))
+        self._client.command(f"INSERT INTO {db}.logs_v2 ({columns}) SELECT {columns} FROM {db}.logs")
+        self._client.command(f"RENAME TABLE {db}.logs TO {db}.logs_legacy, {db}.logs_v2 TO {db}.logs")
+        self._client.command(f"DROP TABLE {db}.logs_legacy")
 
     # ------------------------------------------------------------------ inserts
 
-    def insert_logs(self, rows: list[dict[str, Any]]) -> None:
+    def insert_logs(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """Insert a batch, deduplicating rows that carry a client log id.
+
+        The pre-insert lookup makes the outcome exact for a single-writer pipeline and
+        keeps conflicting content out of storage; ReplacingMergeTree is the backstop for
+        a replayed or raced insert.
+        """
+        counts = {"inserted": 0, "duplicates": 0, "conflicts": 0}
         if not rows:
-            return
+            return counts
+        if any(r.get("log_id") for r in rows):
+            existing = self._existing_hashes(rows)
+            kept = []
+            for row in rows:
+                identifier = row.get("log_id")
+                if not identifier:
+                    kept.append(row)
+                    continue
+                key = (row.get("tenant_id", ""), identifier)
+                if key not in existing:
+                    kept.append(row)
+                elif existing[key] == row.get("content_hash", ""):
+                    counts["duplicates"] += 1
+                else:
+                    counts["conflicts"] += 1
+            rows = kept
+        if not rows:
+            return counts
         column_names = ["timestamp", "service", "level", "message",
-                        "trace_id", "span_id", "metadata", "host", "tenant_id", "log_id"]
+                        "trace_id", "span_id", "metadata", "host", "tenant_id", "log_id",
+                        "content_hash"]
         data = [
             (
                 r["timestamp"],
@@ -90,7 +140,10 @@ TTL toDateTime(timestamp) + INTERVAL 30 DAY
                 r.get("metadata", "{}"),
                 r.get("host", ""),
                 r.get("tenant_id", ""),
-                r.get("log_id", ""),
+                # Unkeyed records must never share the sort key, or ReplacingMergeTree
+                # would collapse unrelated logs into one row.
+                r.get("log_id") or str(uuid4()),
+                r.get("content_hash", ""),
             )
             for r in rows
         ]
@@ -99,6 +152,22 @@ TTL toDateTime(timestamp) + INTERVAL 30 DAY
             data=data,
             column_names=column_names,
         )
+        counts["inserted"] = len(data)
+        return counts
+
+    def _existing_hashes(self, rows: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+        db = settings.CLICKHOUSE_DATABASE
+        keyed = {(r.get("tenant_id", ""), r["log_id"]) for r in rows if r.get("log_id")}
+        if not keyed:
+            return {}
+        tenants = ", ".join(f"'{_escape_sql_string(value)}'" for value in sorted({k[0] for k in keyed}))
+        identifiers = ", ".join(f"'{_escape_sql_string(value)}'" for value in sorted({k[1] for k in keyed}))
+        result = self._client.query(
+            f"SELECT tenant_id, log_id, any(content_hash) FROM {db}.logs FINAL "
+            f"WHERE tenant_id IN ({tenants}) AND log_id IN ({identifiers}) "
+            "GROUP BY tenant_id, log_id"
+        )
+        return {(row[0], row[1]): row[2] for row in result.result_rows or []}
 
     # ------------------------------------------------------------------ helpers
 
@@ -172,7 +241,7 @@ TTL toDateTime(timestamp) + INTERVAL 30 DAY
         db = settings.CLICKHOUSE_DATABASE
         query = f"""
 SELECT timestamp, service, level, message, trace_id, span_id, metadata, host
-FROM {db}.logs
+FROM {db}.logs FINAL
 WHERE {where_sql}
 ORDER BY timestamp DESC, log_id DESC
 LIMIT {limit} OFFSET {offset}
@@ -195,7 +264,7 @@ LIMIT {limit} OFFSET {offset}
         )
         db = settings.CLICKHOUSE_DATABASE
         result = self._client.query(
-            f"SELECT count() FROM {db}.logs WHERE {where_sql}"
+            f"SELECT count() FROM {db}.logs FINAL WHERE {where_sql}"
         )
         return self._scalar(result)
 
@@ -210,26 +279,26 @@ LIMIT {limit} OFFSET {offset}
         error_where = self._build_where(level="error", from_ts=from_ts, to_ts=to_ts, tenant_id=tenant_id)
 
         total_count = self._scalar(
-            self._client.query(f"SELECT count() FROM {db}.logs WHERE {where}")
+            self._client.query(f"SELECT count() FROM {db}.logs FINAL WHERE {where}")
         )
 
         level_rows = self._client.query(f"""
 SELECT level, count() AS cnt
-FROM {db}.logs WHERE {where}
+FROM {db}.logs FINAL WHERE {where}
 GROUP BY level ORDER BY cnt DESC
 """).result_rows or []
         count_by_level = {str(r[0]): int(r[1]) for r in level_rows}
 
         svc_rows = self._client.query(f"""
 SELECT service, count() AS cnt
-FROM {db}.logs WHERE {where}
+FROM {db}.logs FINAL WHERE {where}
 GROUP BY service ORDER BY cnt DESC LIMIT 20
 """).result_rows or []
         count_by_service = {str(r[0]): int(r[1]) for r in svc_rows}
 
         hourly_rows = self._client.query(f"""
 SELECT toStartOfHour(timestamp) AS hour, count() AS cnt
-FROM {db}.logs WHERE {error_where}
+FROM {db}.logs FINAL WHERE {error_where}
 GROUP BY hour ORDER BY hour ASC
 """).result_rows or []
         error_rate_per_hour = [
@@ -240,7 +309,7 @@ GROUP BY hour ORDER BY hour ASC
 
         top_error_rows = self._client.query(f"""
 SELECT message, service, count() AS cnt
-FROM {db}.logs WHERE {error_where}
+FROM {db}.logs FINAL WHERE {error_where}
 GROUP BY message, service ORDER BY cnt DESC LIMIT 10
 """).result_rows or []
         top_errors = [
@@ -260,7 +329,7 @@ GROUP BY message, service ORDER BY cnt DESC LIMIT 10
         db = settings.CLICKHOUSE_DATABASE
         result = self._client.query(f"""
 SELECT service, max(timestamp) AS last_seen, count() AS total_logs
-FROM {db}.logs
+FROM {db}.logs FINAL
 WHERE {self._build_where(tenant_id=tenant_id)}
 GROUP BY service ORDER BY last_seen DESC, service ASC LIMIT 500
 """)
@@ -291,7 +360,7 @@ GROUP BY service ORDER BY last_seen DESC, service ASC LIMIT 500
         db = settings.CLICKHOUSE_DATABASE
         result = self._client.query(f"""
 SELECT {group_col} AS k, count() AS cnt
-FROM {db}.logs WHERE {where_sql}
+FROM {db}.logs FINAL WHERE {where_sql}
 GROUP BY k ORDER BY cnt DESC LIMIT {limit}
 """)
         rows = result.result_rows if hasattr(result, "result_rows") else []
@@ -303,6 +372,6 @@ GROUP BY k ORDER BY cnt DESC LIMIT {limit}
         in_list = ", ".join(f"'{_escape_sql_string(t)}'" for t in trace_ids)
         db = settings.CLICKHOUSE_DATABASE
         result = self._client.query(
-            f"SELECT count() FROM {db}.logs WHERE {self._build_where(tenant_id=tenant_id)} AND trace_id IN ({in_list})"
+            f"SELECT count() FROM {db}.logs FINAL WHERE {self._build_where(tenant_id=tenant_id)} AND trace_id IN ({in_list})"
         )
         return self._scalar(result)

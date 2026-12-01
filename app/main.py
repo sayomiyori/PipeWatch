@@ -56,15 +56,22 @@ async def _flush_loop(app: FastAPI) -> None:
                     # The lease fences acknowledgement; an ambiguous DB write may replay.
                     write = asyncio.create_task(asyncio.to_thread(app.state.clickhouse.insert_logs, batch))
                     cancelled = False
+                    counts = {}
                     try:
-                        await asyncio.shield(write)
+                        counts = await asyncio.shield(write) or {}
                     except asyncio.CancelledError:
                         cancelled = True
-                        await write
+                        counts = await write or {}
                     except Exception:
                         logger.warning("ClickHouse insert failed; pending records retained")
                         await asyncio.sleep(interval)
                         continue
+                    if counts.get("conflicts"):
+                        # Same log_id, different content: keep the stored row, drop the newcomer.
+                        logger.warning(
+                            "log identity conflict; duplicate content dropped",
+                            extra={"conflicts": counts["conflicts"]},
+                        )
                     if await store.acknowledge(token):
                         try:
                             await app.state.redis_publisher.publish_logs(batch)
