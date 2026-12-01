@@ -56,6 +56,18 @@ class Settings:
     ALERT_COOLDOWN_SECONDS: float = float(
         os.getenv("ALERT_COOLDOWN_SECONDS", "300")
     )
+    # Notification budgets: a firing consumes one unit per scope. Suppressed firings
+    # are counted but never delivered and never stored as events.
+    ALERT_TENANT_BUDGET: int = int(os.getenv("ALERT_TENANT_BUDGET", "10"))
+    ALERT_TENANT_BUDGET_SECONDS: int = int(os.getenv("ALERT_TENANT_BUDGET_SECONDS", "600"))
+    ALERT_GLOBAL_BUDGET: int = int(os.getenv("ALERT_GLOBAL_BUDGET", "60"))
+    ALERT_GLOBAL_BUDGET_SECONDS: int = int(os.getenv("ALERT_GLOBAL_BUDGET_SECONDS", "60"))
+
+    # A batch that fails to flush this many times in one process is quarantined so the
+    # pipeline keeps advancing instead of blocking on a permanent poison record.
+    APP_FLUSH_MAX_ATTEMPTS: int = int(os.getenv("APP_FLUSH_MAX_ATTEMPTS", "5"))
+    APP_DEAD_LETTER_MAX_ENTRIES: int = int(os.getenv("APP_DEAD_LETTER_MAX_ENTRIES", "1000"))
+    APP_DEAD_LETTER_TTL_SECONDS: int = int(os.getenv("APP_DEAD_LETTER_TTL_SECONDS", "604800"))
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
 
