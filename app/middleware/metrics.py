@@ -35,6 +35,11 @@ ALERTS_FIRED = Counter(
     "pipewatch_alerts_fired_total",
     "Times an alert fired (threshold met after cooldown)",
 )
+ALERTS_SUPPRESSED = Counter(
+    "pipewatch_alerts_suppressed_total",
+    "Firings suppressed by a notification budget (no tenant labels)",
+    ["scope"],
+)
 
 
 class MetricsMiddleware(BaseHTTPMiddleware):

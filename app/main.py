@@ -47,6 +47,7 @@ async def _flush_loop(app: FastAPI) -> None:
                         return
 
             heartbeat = asyncio.create_task(renew())
+            failures = 0
             try:
                 while not lost.is_set():
                     batch = await store.claim(token)
@@ -59,12 +60,25 @@ async def _flush_loop(app: FastAPI) -> None:
                     counts = {}
                     try:
                         counts = await asyncio.shield(write) or {}
+                        failures = 0
                     except asyncio.CancelledError:
                         cancelled = True
                         counts = await write or {}
+                        failures = 0
                     except Exception:
-                        logger.warning("ClickHouse insert failed; pending records retained")
-                        await asyncio.sleep(interval)
+                        failures += 1
+                        if failures >= max(1, settings.APP_FLUSH_MAX_ATTEMPTS):
+                            # A permanently failing batch must not block the pipeline forever.
+                            quarantined = await store.quarantine(token, batch, "clickhouse_insert_failed")
+                            failures = 0
+                            if quarantined:
+                                logger.warning(
+                                    "ingest batch quarantined after repeated flush failures",
+                                    extra={"records": len(batch)},
+                                )
+                        else:
+                            logger.warning("ClickHouse insert failed; pending records retained")
+                            await asyncio.sleep(interval)
                         continue
                     if counts.get("conflicts"):
                         # Same log_id, different content: keep the stored row, drop the newcomer.

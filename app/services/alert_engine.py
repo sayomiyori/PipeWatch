@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 
 from app.config import settings
-from app.middleware.metrics import ALERT_EVALUATIONS, ALERTS_FIRED
+from app.middleware.metrics import ALERT_EVALUATIONS, ALERTS_FIRED, ALERTS_SUPPRESSED
 from app.services.callback import post_callback
 from app.services.clickhouse import ClickHouseService
 
@@ -56,7 +56,12 @@ class AlertEngine:
                         "service": rule.get("service_filter"), "min_level": rule.get("level_filter"),
                         "delivery_status": "pending" if rule.get("notification_channel") else "not_requested",
                     }
-                    if not await store.begin_event(tenant_id, rule_id, event, rule["cooldown_minutes"] * 60, rule):
+                    outcome = await store.begin_event(tenant_id, rule_id, event, rule["cooldown_minutes"] * 60, rule)
+                    if outcome == 0:
+                        continue
+                    if outcome in (2, 3):
+                        # Budget suppression: no event, no notification, counted without tenant labels.
+                        ALERTS_SUPPRESSED.labels(scope="tenant" if outcome == 2 else "global").inc()
                         continue
                     ALERTS_FIRED.inc()
                     channel, target = rule.get("notification_channel"), rule.get("notification_target")
