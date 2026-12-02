@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from uuid import UUID
 
@@ -20,7 +20,7 @@ async def authorize(connection: HTTPConnection, permission: str) -> str:
     except ValueError:
         raise HTTPException(422, "X-Tenant-ID must be a UUID") from None
     if not settings.AUTHFORTRESS_URL:
-        raise HTTPException(503, "Identity service unavailable")
+        raise HTTPException(503, "Identity service unavailable", headers={"Retry-After": str(settings.APP_RETRY_AFTER_SECONDS)})
     try:
         async with httpx.AsyncClient(
             timeout=settings.AUTHFORTRESS_TIMEOUT_SECONDS, trust_env=False, follow_redirects=False,
@@ -41,7 +41,7 @@ async def authorize(connection: HTTPConnection, permission: str) -> str:
             raise ValueError("Invalid write authorization")
         UUID(context["user_id"])
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, KeyError, AttributeError):
-        raise HTTPException(503, "Identity service unavailable") from None
+        raise HTTPException(503, "Identity service unavailable", headers={"Retry-After": str(settings.APP_RETRY_AFTER_SECONDS)}) from None
     return tenant_id
 
 

@@ -27,7 +27,10 @@ class RedisState:
             return 1""", 2, self.queue, self.processing, settings.APP_QUEUE_MAXSIZE, *encoded,
         )
         if not result:
-            raise HTTPException(429, "Ingest backlog is full")
+            raise HTTPException(
+                429, "Ingest backlog is full",
+                headers={"Retry-After": str(settings.APP_RETRY_AFTER_SECONDS)},
+            )
 
     async def claim(self, token: str) -> list[dict[str, Any]]:
         rows = await self.redis.eval(

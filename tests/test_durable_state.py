@@ -23,6 +23,7 @@ async def test_batch_capacity_is_atomic_and_claim_fences_stale_ack(monkeypatch, 
     with pytest.raises(HTTPException) as error:
         await redis_state.enqueue([record, record])
     assert error.value.status_code == 429
+    assert error.value.headers["Retry-After"] == str(settings.APP_RETRY_AFTER_SECONDS)
     assert await redis_state.redis.llen(redis_state.queue) == 1
     await redis_state.redis.set(redis_state.lease, "new-worker", px=30000)
     assert await redis_state.claim("stale-worker") == []

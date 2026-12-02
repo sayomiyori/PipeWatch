@@ -143,7 +143,10 @@ if settings.METRICS_ENABLED:
 
 @app.exception_handler(RedisError)
 async def redis_unavailable(request: Request, error: RedisError):
-    return JSONResponse({"detail": "Durable state unavailable"}, status_code=503)
+    return JSONResponse(
+        {"detail": "Durable state unavailable"}, status_code=503,
+        headers={"Retry-After": str(settings.APP_RETRY_AFTER_SECONDS)},
+    )
 
 
 @app.get("/health")
