@@ -62,6 +62,9 @@ class Settings:
     ALERT_TENANT_BUDGET_SECONDS: int = int(os.getenv("ALERT_TENANT_BUDGET_SECONDS", "600"))
     ALERT_GLOBAL_BUDGET: int = int(os.getenv("ALERT_GLOBAL_BUDGET", "60"))
     ALERT_GLOBAL_BUDGET_SECONDS: int = int(os.getenv("ALERT_GLOBAL_BUDGET_SECONDS", "60"))
+    # Advertised to producers on 429/503 so they back off instead of hammering a full
+    # backlog or an unavailable dependency.
+    APP_RETRY_AFTER_SECONDS: int = int(os.getenv("APP_RETRY_AFTER_SECONDS", "5"))
 
     # A batch that fails to flush this many times in one process is quarantined so the
     # pipeline keeps advancing instead of blocking on a permanent poison record.

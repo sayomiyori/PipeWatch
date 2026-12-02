@@ -149,6 +149,7 @@ async def test_identity_is_not_cached_and_redis_outage_is_503(platform, redis_st
         monkeypatch.setattr(redis_state.redis, "eval", fail)
         response = await client.post("/api/v1/logs", json={"service": "svc", "level": "info", "message": "outage"})
         assert response.status_code == 503
+        assert response.headers["Retry-After"] == str(settings.APP_RETRY_AFTER_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -204,3 +205,15 @@ def test_websocket_uses_tenant_stream_and_rechecks_revocation(platform, isolated
                 websocket.receive_json()
             assert error.value.code == 1008
     redis.close()
+
+
+@pytest.mark.asyncio
+async def test_identity_outage_advertises_retry_after(platform, redis_state):
+    app = make_app(redis_state)
+    headers = {"Authorization": "Bearer unavailable", "X-Tenant-ID": platform.a}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+    ) as client:
+        response = await client.post("/api/v1/logs", json={"service": "svc", "level": "info", "message": "x"})
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == str(settings.APP_RETRY_AFTER_SECONDS)
